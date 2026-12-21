@@ -262,6 +262,8 @@ class ViduS3AvatarRefinerRequest:
     reference_latent: Tensor | None = None
     latent_start: int = 0
     seed: int = 0
+    upscaled_latent: Tensor | None = None
+    upscaled_latent_noised: bool = False
 
 
 @dataclass
@@ -428,3 +430,8 @@ def watermark_frames(frames: torch.Tensor) -> torch.Tensor:
     patch[..., :h, :w].add_((1 - patch[..., :h, :w]) * (blend * 0.15))
     out[..., y : y + h + 1, x : x + w + 1] = patch.mul_(2.0).sub_(1.0)
     return out
+
+
+def rgb24_frames(video: torch.Tensor) -> torch.Tensor:
+    """Convert ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to ``[F, H, W, 3]`` uint8 on its device."""
+    return video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().contiguous()

@@ -106,11 +106,13 @@ class ViduS3DenseBackbone(nn.Module):
         kv_cache_max_frames: int | None = None,
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        pack_avatar_history: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
             raise ValueError(f"Unknown task: {task!r}")
         avatar = task == "avatar"
+        self.pack_avatar_history = avatar and pack_avatar_history
         gemm_backend = self.DEFAULT_GEMM_BACKEND if gemm_backend is None else gemm_backend
         if gemm_backend not in self.ALLOWED_GEMM_BACKENDS:
             raise ValueError(f"Mini gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
@@ -371,7 +373,9 @@ class ViduS3DenseBackbone(nn.Module):
 
         prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
         kv_sig: tuple[int, int, int, int, int] | None = None
-        if self.avatar_graph is not None or (not prefill and self.device.type == "musa"):
+        if self.avatar_graph is not None or (
+            not prefill and (self.device.type == "musa" or self.pack_avatar_history)
+        ):
             video_history = tuple([part.video[i] for part in cache] for i in range(len(self.vidu_blocks)))
             curr_tokens = frames * height * width
             max_hist_frames = 1 + (self.sink_chunks + self.window_chunks - 1) * BODY_FRAMES
@@ -1103,6 +1107,25 @@ class DenseAttention(nn.Module):
             pos += n
         return PreparedAvatarKV(key_buf, val_buf, prefix_len, current_len)
 
+    tiled_avatar_rope = False
+
+    def rotate_avatar_video(
+        self, value: Tensor, phases: RotaryPhases, *, bias: Tensor | None, out: Tensor | None = None,
+    ) -> Tensor:
+        if (
+            self.tiled_avatar_rope and ascend_fast_mode(value.device)
+            and value.dtype == torch.bfloat16 and value.stride(-1) == 1
+            and phases.widths == (32, 48, 48) and phases.cos.size(0) == value.size(0)
+        ):
+            from vllm_omni.platforms.npu.models.vidu_s3_rotary import video_rotary_bf16
+
+            rotated = video_rotary_bf16(value.transpose(0, 1).unsqueeze(0), phases.cos, phases.sin)
+            result = rotated.squeeze(0).transpose(0, 1)
+            if bias is not None:
+                result.add_(bias)
+            return result if out is None else out.copy_(result)
+        return apply_rotary(value, phases, add_bias=bias, out=out)
+
     def forward(
         self,
         video,
@@ -1121,15 +1144,15 @@ class DenseAttention(nn.Module):
         if prepared_kv is not None:
             k_slot = prepared_kv.key.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
             v_slot = prepared_kv.value.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
-            q = apply_rotary(
-                q,
-                video_rope,
-                norm_weight=self.q_layernorm.weight,
-                apply_norm=True,
-                add_bias=identity,
+            q = (
+                self.rotate_avatar_video(self.q_layernorm(q), video_rope, bias=identity)
+                if self.tiled_avatar_rope
+                else apply_rotary(
+                    q, video_rope, norm_weight=self.q_layernorm.weight, apply_norm=True, add_bias=identity
+                )
             )
             k_norm = self.k_layernorm(k)
-            apply_rotary(k_norm, video_rope, add_bias=identity, out=k_slot)
+            self.rotate_avatar_video(k_norm, video_rope, bias=identity, out=k_slot)
             if write:
                 v_cont = v.contiguous()
                 v_slot.copy_(v_cont)
@@ -1148,7 +1171,7 @@ class DenseAttention(nn.Module):
             apply_norm=True,
             add_bias=identity,
         )
-        k = apply_rotary(k, video_rope, add_bias=identity)
+        k = self.rotate_avatar_video(k, video_rope, bias=identity)
         keys, values = [], []
         assert conditions is not None
         if conditions.reference is not None:

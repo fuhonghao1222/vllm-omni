@@ -240,10 +240,12 @@ class Int8Linear(nn.Module):
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
         self.group_size = group_size
         self.register_buffer("_native_weight_scale", None, persistent=False)
+        self.register_buffer("_predequant_weight", None, persistent=False)
         self.register_buffer("_fp8_weight_t", None, persistent=False)
         self.register_buffer("_fp8_weight_scale_t", None, persistent=False)
         self._use_sm90_int8 = False
         self.autotune_int8 = False
+        self.use_transposed_ascend_int8 = False
 
     def enable_sm90_int8(self) -> None:
         """Enable the preloaded SM90 TMA+WGMMA INT8 GEMM path for this layer."""
@@ -267,6 +269,13 @@ class Int8Linear(nn.Module):
         self.weight_scale = None
         self._use_sm90_int8 = False
 
+    @torch.no_grad()
+    def prepare_predequant_weight(self) -> None:
+        scales = self.weight_scale.bfloat16().unsqueeze(-1)
+        self._predequant_weight = (
+            self.weight.unflatten(1, (-1, self.group_size)).bfloat16() * scales
+        ).flatten(1).contiguous()
+
     def forward(self, x: Tensor, *, swiglu: bool = False) -> Tensor:
         if self._fp8_weight_t is not None:
             from .kernels.gemm import fp8_linear
@@ -275,6 +284,10 @@ class Int8Linear(nn.Module):
             return out if self.bias is None else out + self.bias
         if swiglu:
             raise ValueError("swiglu=True on Int8Linear requires enable_fp8_linear()")
+        if self._predequant_weight is not None and ascend_fast_mode(x.device):
+            flat = x.reshape(-1, x.shape[-1]).bfloat16().contiguous()
+            out = F.linear(flat, self._predequant_weight).reshape(*x.shape[:-1], self.weight.shape[0]).to(x.dtype)
+            return out if self.bias is None else out + self.bias
         from .kernels.gemm import int8_linear
 
         if (
@@ -287,9 +300,11 @@ class Int8Linear(nn.Module):
             from vllm_omni.platforms.npu.models.vidu_s3 import native_int8_linear
 
             if self._native_weight_scale is None:
-                # Keep the logical checkpoint shape while storing [K, N] contiguously.
-                self.weight = self.weight.T.contiguous().T
-                self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
+                if self.use_transposed_ascend_int8:
+                    self._native_weight_scale = self.weight_scale.bfloat16().contiguous().T
+                else:
+                    self.weight = self.weight.T.contiguous().T
+                    self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
             out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
         else:
             weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()

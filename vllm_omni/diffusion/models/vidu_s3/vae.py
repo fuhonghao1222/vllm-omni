@@ -28,7 +28,9 @@ Weight layout on disk::
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from types import MethodType
 
 import torch
 import torch.distributed as dist
@@ -39,7 +41,7 @@ from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     OmniAutoencoderKLWan,
 )
 
-from .utils import resolve_gpu_device
+from .utils import _watermark_alpha, resolve_gpu_device, rgb24_frames, watermark_frames
 
 # ---------------------------------------------------------------------------
 # Architecture constants
@@ -176,6 +178,87 @@ UNIFIED_CONFIG = {**VAE_BASE_CONFIG, "decoder_base_dim": 64}
 # ---------------------------------------------------------------------------
 
 
+def install_image_conv2d(vae: OmniAutoencoderKLWan, *, implicit_padding: bool = False) -> int:
+    """Specialize encoder convolutions for a single frame with no causal cache."""
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
+
+    def specialize(conv: WanCausalConv3d) -> None:
+        original = conv.forward
+        # The earlier temporal taps only see causal zero padding in this case.
+        conv.register_buffer("_vidu_image_weight", conv.weight[:, :, -1].contiguous(), persistent=False)
+        pad_w, right, pad_h, bottom = conv._padding[:4]
+        use_implicit = implicit_padding and pad_w == right and pad_h == bottom
+
+        def forward(self, x, cache_x=None):
+            if x.shape[2] != 1 or cache_x is not None:
+                return original(x, cache_x)
+            x = x[:, :, 0]
+            if not use_implicit:
+                x = F.pad(x, self._padding[:4])
+            return F.conv2d(
+                x, self._vidu_image_weight, self.bias, self.stride[1:],
+                padding=(pad_h, pad_w) if use_implicit else 0,
+                dilation=self.dilation[1:], groups=self.groups,
+            ).unsqueeze(2)
+
+        conv.forward = MethodType(forward, conv)
+
+    count = 0
+    for name, conv in vae.named_modules():
+        if (
+            type(conv) is WanCausalConv3d
+            and (name.startswith("encoder.") or name == "quant_conv")
+            and conv.stride[0] == conv.dilation[0] == 1
+            and conv._padding[4:] == (conv.kernel_size[0] - 1, 0)
+        ):
+            specialize(conv)
+            count += 1
+    return count
+
+
+def install_decoder_implicit_spatial_padding(vae: OmniAutoencoderKLWan) -> int:
+    """Pass symmetric spatial padding to Conv3D while keeping the causal time input."""
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
+
+    def specialize(conv: WanCausalConv3d, pad_w: int, pad_h: int, left: int) -> None:
+        def forward(self, x, cache_x=None):
+            tpad = left
+            if cache_x is not None and left:
+                cache_x = cache_x.to(x.device)
+                x = torch.cat((cache_x, x), dim=2)
+                tpad -= cache_x.shape[2]
+            if tpad:
+                x = F.pad(x, (0, 0, 0, 0, tpad, 0))
+            return F.conv3d(
+                x, self.weight, self.bias, padding=(0, pad_h, pad_w), groups=self.groups,
+            )
+
+        conv.forward = MethodType(forward, conv)
+
+    count = 0
+    for conv in vae.decoder.modules():
+        if type(conv) is not WanCausalConv3d or conv.stride != (1, 1, 1) or conv.dilation != (1, 1, 1):
+            continue
+        pad_w, right, pad_h, bottom, left, end = conv._padding
+        if pad_w == right and pad_h == bottom and end == 0 and (pad_w or pad_h):
+            specialize(conv, pad_w, pad_h, left)
+            count += 1
+    return count
+
+
+def install_ascend_norm_epilogue(vae: OmniAutoencoderKLWan) -> int:
+    """Fuse normalization epilogues on this VAE after lossless binding."""
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath.forwards import CFG_ATTR, is_diffusers_rms_norm
+
+    installed = 0
+    for module in vae.modules():
+        config = getattr(module, CFG_ATTR, None)
+        if config is not None and not config.channels_last and is_diffusers_rms_norm(module):
+            setattr(module, CFG_ATTR, replace(config, ascend_norm_epilogue=True))
+            installed += 1
+    return installed
+
+
 class ViduS3VideoCodec(nn.Module):
     """Vidu S3 video codec backed by one ``OmniAutoencoderKLWan``.
 
@@ -188,6 +271,9 @@ class ViduS3VideoCodec(nn.Module):
     rank, encode and decode are split spatially across its ranks; pass
     ``None`` for single-GPU inference.
     """
+
+    stage_decode_group: dist.ProcessGroup | None = None
+    trim_decode_halo = False
 
     def __init__(
         self,
@@ -255,6 +341,52 @@ class ViduS3VideoCodec(nn.Module):
     def encode_tile(self, pixels: torch.Tensor) -> torch.Tensor:
         posterior = self.vae.encode(pixels.contiguous()).latent_dist
         return self.to_latent(posterior.mode())
+
+    @torch.inference_mode()
+    def encode_sharded_feedback(self, pixels: torch.Tensor) -> torch.Tensor:
+        """Shard the first Wan encoder stage and reconstruct its full activation."""
+        group = self.stage_decode_group
+        if (
+            group is None
+            or dist.get_world_size(group) != 4
+            or pixels.device.type != "npu"
+            or tuple(pixels.shape) != (1, 3, 1, 1376, 768)
+        ):
+            return self.encode(pixels, image=True)
+
+        from diffusers.models.autoencoders.autoencoder_kl_wan import patchify
+
+        from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import forwards as fp
+
+        vae = self.vae
+        encoder = vae.encoder
+        # Patchification and the first downsample each halve the height.
+        # Four output rows cover the input stem, its four residual
+        # convolutions, and the stride-two downsampler's receptive field.
+        stride, halo = 4, 4
+        rows = pixels.size(-2) // stride
+        width = rows // 4
+        start = dist.get_rank(group) * width
+        left, right = max(0, start - halo), min(rows, start + width + halo)
+        local = pixels[..., left * stride : right * stride, :].to(self.mean).contiguous()
+        x = patchify(local, patch_size=2)
+        cache, index = [None] * len(vae._enc_feat_map), [0]
+        x = fp._run_cached_causal_conv(encoder.conv_in, x, cache, index[0])
+        index[0] += 1
+        x = encoder.down_blocks[0](x, feat_cache=cache, feat_idx=index)
+        x = x.narrow(-2, start - left, width).contiguous()
+        gathered = x.new_empty((4, *x.shape[1:]))
+        dist.all_gather_into_tensor(gathered, x, group=group)
+        x = torch.cat(gathered.split(1), dim=-2)
+
+        # Keep the remaining convolutions and global attention at their
+        # reference shapes. The private cache belongs to this one image.
+        for block in encoder.down_blocks[1:]:
+            x = block(x, feat_cache=cache, feat_idx=index)
+        x = encoder.mid_block(x, feat_cache=cache, feat_idx=index)
+        x = fp._run_norm_act_cached_conv(encoder.norm_out, encoder.nonlinearity, encoder.conv_out, x, cache, index[0])
+        mean, _ = vae.quant_conv(x.contiguous()).chunk(2, dim=1)
+        return self.to_latent(mean).float()
 
     def encode_tiles(self, pixels: torch.Tensor) -> torch.Tensor:
         """Tiled encode for large spatial inputs with blended seam."""
@@ -342,13 +474,56 @@ class ViduS3VideoCodec(nn.Module):
         the interleaved ``encode()`` calls that build the next chunk's editing
         reference.
         """
-        size = 1 if self.group is None else dist.get_world_size(self.group)
+        group = self.stage_decode_group if self.stage_decode_group is not None else self.group
+        size = 1 if group is None else dist.get_world_size(group)
         z_scaled = self.from_latent(z)
 
         if size == 1:
             return self.decode_local(z_scaled)
 
-        rank = dist.get_rank(self.group)
+        tile, widths, axis = self._decode_tile(z_scaled, group)
+        return self._gather_decode(tile, widths, axis, group)
+
+    @torch.inference_mode()
+    def decode_packed_window(
+        self, z: torch.Tensor, *, remaining: int, need_feedback: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+        """Gather feedback in decoder dtype and send vertical media stripes as RGB8."""
+        group = self.stage_decode_group
+        if group is None:
+            raise RuntimeError("Packed Avatar decode requires the Refiner group")
+        tile, widths, axis = self._decode_tile(self.from_latent(z), group)
+        rank = dist.get_rank(group)
+        frame_count = min(tile.size(2), remaining)
+        feedback = self._gather_decode(tile[:, :, -1:], widths, axis, group) if need_feedback else None
+        width = z.size(-1) * 16
+        if not frame_count:
+            media = tile.new_empty((0, z.size(-2) * 16, width, 3), dtype=torch.uint8) if rank == 0 else None
+            return media, feedback, frame_count
+        stamp_height = _watermark_alpha(max(18, width // 32), tile.device, torch.float32).size(0)
+        if axis != -2 or widths[-1] * 16 < stamp_height + 10:
+            frames = self._gather_decode(tile[:, :, :frame_count], widths, axis, group)
+            media = rgb24_frames(watermark_frames(frames)) if rank == 0 else None
+            return media, feedback, frame_count
+
+        pixels = tile[:, :, :frame_count, : widths[rank] * 16].float()
+        media = rgb24_frames(watermark_frames(pixels) if rank == len(widths) - 1 else pixels)
+        ranks = dist.get_process_group_ranks(group)
+        if rank != 0:
+            dist.send(media, dst=ranks[0], group=group)
+            return None, feedback, frame_count
+        stripes = [media]
+        for rows, peer in zip(widths[1:], ranks[1:], strict=True):
+            stripe = media.new_empty((frame_count, rows * 16, width, 3))
+            dist.recv(stripe, src=peer, group=group)
+            stripes.append(stripe)
+        return torch.cat(stripes, dim=1), feedback, frame_count
+
+    def _decode_tile(
+        self, z_scaled: torch.Tensor, group: dist.ProcessGroup,
+    ) -> tuple[torch.Tensor, list[int], int]:
+        rank = dist.get_rank(group)
+        size = dist.get_world_size(group)
         axis = -2 if z_scaled.size(-2) >= z_scaled.size(-1) else -1
         total = z_scaled.size(axis)
         halo = 4
@@ -366,13 +541,43 @@ class ViduS3VideoCodec(nn.Module):
         left = max(0, start - halo)
         end = min(total, start + widths[rank] + halo)
         local = z_scaled.narrow(axis, left, end - left)
-        pixels = self.decode_local(local)
-        pixels = pixels.narrow(axis, (start - left) * 16, widths[rank] * 16).contiguous()
+        trim_left = 0
+        if (
+            self.trim_decode_halo
+            and self.stage_decode_group is not None
+            and z_scaled.device.type == "npu"
+            and size == 4
+            and z_scaled.shape[-2:] == (86, 48)
+        ):
+            # Keep eight feature rows of halo for the final up block.
+            trim_left = 24 if left < start else 0
+            trim_right = 24 if end > start + widths[rank] else 0
+            decoder = self.vae.decoder
+            decoder._vidu_spatial_tail_trim = trim_left, trim_right
+            try:
+                pixels = self.decode_local(local)
+            finally:
+                del decoder._vidu_spatial_tail_trim
+        else:
+            pixels = self.decode_local(local)
+        crop = (start - left) * 16 - 2 * trim_left
+        pixels = pixels.narrow(axis, crop, widths[rank] * 16).contiguous()
         pad = (max(widths) - widths[rank]) * 16
-        padded = F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad))
-        parts = [torch.empty_like(padded) for rank_width in widths]
-        dist.all_gather(parts, padded, group=self.group)
-        return torch.cat([p.narrow(axis, 0, w * 16) for p, w in zip(parts, widths)], dim=axis)
+        return F.pad(pixels, (0, pad) if axis == -1 else (0, 0, 0, pad)), widths, axis
+
+    def _gather_decode(
+        self, padded: torch.Tensor, widths: list[int], axis: int, group: dist.ProcessGroup,
+    ) -> torch.Tensor:
+        padded = padded.contiguous()
+        if self.stage_decode_group is not None:
+            packed = padded.new_empty((len(widths), *padded.shape))
+            dist.all_gather_into_tensor(packed.flatten(0, 1), padded, group=group)
+            parts = packed.unbind()
+        else:
+            parts = [torch.empty_like(padded) for _ in widths]
+            dist.all_gather(parts, padded, group=group)
+        frames = torch.cat([p.narrow(axis, 0, w * 16) for p, w in zip(parts, widths)], dim=axis)
+        return frames.float()
 
     def decode_local(self, z_scaled: torch.Tensor) -> torch.Tensor:
         """Single-rank frame-by-frame causal decode via ``_decode_temporal``."""
@@ -384,4 +589,4 @@ class ViduS3VideoCodec(nn.Module):
         )
         self.causal_decode_started = True
         # _decode_temporal(keep_cache=True) returns a tuple (tensor,)
-        return result[0].float()
+        return result[0] if self.stage_decode_group is not None else result[0].float()

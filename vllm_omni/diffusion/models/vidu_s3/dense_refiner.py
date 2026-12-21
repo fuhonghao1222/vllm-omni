@@ -44,6 +44,23 @@ from .weights import load_weights, resolve_checkpoint
 Positions = tuple[Tensor | int, RotaryPhases, RotaryPhases | None]
 
 
+def noise_refiner_frames(frames: Tensor, seed: int, start: int) -> None:
+    """Apply the existing deterministic, per-frame Refiner noise in place."""
+    noise_device = torch.device("cpu") if frames.device.type == "npu" else frames.device
+    for offset in range(frames.shape[2]):
+        key = f"astra-windowed-refiner-v1:{seed}:{start + offset}".encode("ascii")
+        noise_seed = int.from_bytes(hashlib.sha256(key).digest()[:8], "little") % 2**63
+        generator = torch.Generator(device=noise_device).manual_seed(noise_seed)
+        frame = frames[0, :, offset]
+        noise = torch.randn(
+            frame.shape,
+            generator=generator,
+            device=noise_device,
+            dtype=torch.float32,
+        ).to(frame.device)
+        frame.copy_(0.5 * frame + 0.5 * noise)
+
+
 class ViduS3DenseRefiner(nn.Module):
     """A learned 2x upscaler followed by one t=0.5 refinement step."""
 
@@ -67,6 +84,29 @@ class ViduS3DenseRefiner(nn.Module):
         for module in self.modules():
             if isinstance(module, Int8Linear):
                 module.enable_fp8_linear()
+
+    def enable_transposed_ascend_int8(self) -> None:
+        """Keep the video projection weights contiguous for native BF16 by INT8 matmul."""
+        for block in self.vidu_blocks:
+            for linear in (
+                block.self_attention.x_qkv,
+                block.self_attention.x_proj,
+                block.x_mlp.linear_fc1,
+                block.x_mlp.linear_fc2,
+            ):
+                if isinstance(linear, Int8Linear):
+                    linear.use_transposed_ascend_int8 = True
+
+    def enable_ascend_avatar_attention(self, *, joint_qkv: bool) -> None:
+        for block in self.vidu_blocks:
+            block.self_attention.ascend_avatar_attention = True
+            block.self_attention.joint_avatar_qkv = joint_qkv
+
+    def enable_predequantized_fc2(self) -> None:
+        for block in self.vidu_blocks:
+            projection = block.x_mlp.linear_fc2
+            if isinstance(projection, Int8Linear):
+                projection.prepare_predequant_weight()
 
     def enable_int8_autotune(self) -> None:
         """Opt this Pro refiner into tuning without changing Mini's shared layer defaults."""
@@ -96,6 +136,7 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         tp_group=None,
+        cache_avatar_positions: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -117,6 +158,7 @@ class ViduS3DenseRefiner(nn.Module):
         hidden, heads = config["hidden_size"], config["num_attention_heads"]
         depth, ffn = config["num_layers"], config["ffn_hidden_size"]
         avatar = task == "avatar"
+        self.cache_avatar_positions = avatar and cache_avatar_positions
         channels = config["video_channels"]
         dac_channels = config["dac_channels"] if avatar else 0
         if heads <= 0 or hidden <= 0 or hidden % (16 * heads) or depth <= 0:
@@ -217,27 +259,25 @@ class ViduS3DenseRefiner(nn.Module):
             audio = dac if self.dac_tail is None else torch.cat((self.dac_tail, dac), dim=-1)
 
         video = video.to(self.device, torch.float32)
-        window = video if first else torch.cat((previous, video), dim=2)
+        prepared = request.upscaled_latent if isinstance(request, ViduS3AvatarRefinerRequest) else None
+        pre_noised = isinstance(request, ViduS3AvatarRefinerRequest) and request.upscaled_latent_noised
+        if pre_noised and prepared is None:
+            raise ValueError("Precomputed Refiner noise requires an upscaled latent")
         first_new = start + int(avatar and first)
-        noise_device = torch.device("cpu") if self.device.type == "npu" else self.device
         with torch.autocast(self.device.type, enabled=False):
-            state = self.upscaler(window)
+            if prepared is None:
+                window = video if previous is None else torch.cat((previous, video), dim=2)
+                state = self.upscaler(window)
+            else:
+                expected = (1, channels, frames + int(not first), 2 * height, 2 * width)
+                if prepared.shape != expected or prepared.dtype != torch.float32 or prepared.device != self.device:
+                    raise ValueError("Precomputed upscaler output must match the Refiner window")
+                state = prepared
             if reference is not None:
                 state[:, :, :1] = reference.to(self.device, torch.float32)
             new = state[:, :, prefix:]
-            for offset in range(new.shape[2]):
-                # Keep the existing per-frame seed convention independent of chunk boundaries.
-                key = f"astra-windowed-refiner-v1:{seed}:{first_new + offset}".encode("ascii")
-                noise_seed = int.from_bytes(hashlib.sha256(key).digest()[:8], "little") % 2**63
-                generator = torch.Generator(device=noise_device).manual_seed(noise_seed)
-                frame = new[0, :, offset]
-                noise = torch.randn(
-                    frame.shape,
-                    generator=generator,
-                    device=noise_device,
-                    dtype=torch.float32,
-                ).to(frame.device)
-                frame.copy_(0.5 * frame + 0.5 * noise)
+            if not pre_noised:
+                noise_refiner_frames(new, seed, first_new)
             velocity = self.forward_with_positions(state, audio, self.prepare_positions(state, audio))
             new.sub_(0.5 * velocity[:, :, prefix:])
         self.previous_lr = video[:, :, -1:].clone()
@@ -248,6 +288,11 @@ class ViduS3DenseRefiner(nn.Module):
     def prepare_positions(self, state: Tensor, audio_ref: Tensor | None) -> Positions:
         _, _, frames, height, width = state.shape
         avatar = self.task == "avatar"
+        key = (state.device, frames, height, width, None if audio_ref is None else audio_ref.shape[-1])
+        if self.cache_avatar_positions and self._avatar_positions is not None:
+            previous_key, positions = self._avatar_positions
+            if previous_key == key:
+                return positions
         head_dim = self.patch_embed[0].out_features // self.num_heads
         video_rope = video_rotary(((frames, height, width),), 0, head_dim, state.device, mode="exp")
         if not avatar:
@@ -270,7 +315,10 @@ class ViduS3DenseRefiner(nn.Module):
                 mode="exp",
                 interpolation=self.rope_interpolate_factor,
             )
-        return selector, video_rope, audio_rope
+        positions = (selector, video_rope, audio_rope)
+        if self.cache_avatar_positions:
+            self._avatar_positions = (key, positions)
+        return positions
 
     def _forward_blocks(
         self,
@@ -314,6 +362,7 @@ class ViduS3DenseRefiner(nn.Module):
     def reset(self) -> None:
         self.previous_lr = self.dac_tail = None
         self.next_start = 0
+        self._avatar_positions: tuple[tuple[torch.device, int, int, int, int | None], Positions] | None = None
 
 
 @triton.jit
@@ -345,7 +394,7 @@ def _refiner_affine_kernel(
     tl.store(out_ptr + row * width + cols, out, mask)
 
 
-def refiner_affine(x, scale, residual=None, *, selector=None):
+def refiner_affine(x, scale, residual=None, *, selector=None, fused_scale=False):
     width = x.shape[-1]
     rows = x.numel() // width if width > 0 else 0
     has_selector = selector is not None
@@ -401,6 +450,9 @@ def refiner_affine(x, scale, residual=None, *, selector=None):
     if ascend_fast_mode(x.device):
         from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
 
+        if fused_scale and selector is None:
+            delta = refiner_rms_norm(values, scale).to(x.dtype)
+            return delta if residual is None else residual + delta
         normalized = refiner_rms_norm(values)
     else:
         normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
@@ -409,6 +461,9 @@ def refiner_affine(x, scale, residual=None, *, selector=None):
 
 
 class RefinerAttention(nn.Module):
+    ascend_avatar_attention = False
+    joint_avatar_qkv = False
+
     def __init__(
         self,
         hidden: int,
@@ -466,10 +521,72 @@ class RefinerAttention(nn.Module):
             return vidu_attention(q, k, v).permute(2, 1, 0, 3)
         return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
 
+    @staticmethod
+    def _ascend_norm(value: Tensor, norm: RMSNorm) -> Tensor:
+        from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
+
+        return refiner_rms_norm(value.float(), norm.weight.float())
+
+    def _attend_avatar_bsnd(
+        self, q: Tensor, k: Tensor, v: Tensor, audio: Tensor, video_rope: RotaryPhases, audio_rope: RotaryPhases,
+    ) -> Tensor:
+        import torch_npu
+
+        from vllm_omni.platforms.npu.models.vidu_s3_rotary import video_rotary_bf16
+
+        band = slice(self.head_start, self.head_start + self.local_heads)
+        audio_qkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
+        aq, ak, av = audio_qkv.transpose(1, 2).unbind(-2)
+        video_tokens = q.size(2)
+        aq = apply_rotary(self._ascend_norm(aq, self.a_q_layernorm), audio_rope, output_dtype=aq.dtype)
+        ak = apply_rotary(self._ascend_norm(ak, self.a_k_layernorm), audio_rope, output_dtype=ak.dtype)
+        q_norm = self._ascend_norm(q, self.q_layernorm)
+        k_norm = self._ascend_norm(k, self.k_layernorm)
+        if self.joint_avatar_qkv:
+            shape = (q.size(0), video_tokens + audio.size(1), self.local_heads, self.head_dim)
+            joint = tuple(q.new_empty(shape) for _ in range(3))
+            video_rotary_bf16(q_norm, video_rope.cos, video_rope.sin, out=joint[0][:, :video_tokens].transpose(1, 2))
+            video_rotary_bf16(k_norm, video_rope.cos, video_rope.sin, out=joint[1][:, :video_tokens].transpose(1, 2))
+            joint[2][:, :video_tokens].copy_(v.transpose(1, 2))
+            for buffer, tail in zip(joint, (aq, ak, av), strict=True):
+                buffer[:, video_tokens:].copy_(tail.transpose(1, 2))
+        else:
+            q = video_rotary_bf16(q_norm, video_rope.cos, video_rope.sin, sequence_major=True)
+            k = video_rotary_bf16(k_norm, video_rope.cos, video_rope.sin, sequence_major=True)
+            joint = tuple(
+                torch.cat((video_part.transpose(1, 2), audio_part.transpose(1, 2)), dim=1)
+                for video_part, audio_part in ((q, aq), (k, ak), (v, av))
+            )
+        return torch_npu.npu_fused_infer_attention_score(
+            *joint,
+            num_heads=self.local_heads,
+            num_key_value_heads=self.local_heads,
+            input_layout="BSND",
+            scale=self.head_dim**-0.5,
+            pre_tokens=65535,
+            next_tokens=65535,
+            sparse_mode=0,
+        )[0].permute(1, 2, 0, 3)
+
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
+        if (
+            self.ascend_avatar_attention
+            and audio is not None
+            and ascend_fast_mode(q.device)
+            and q.size(0) == 1
+            and q.dtype == torch.bfloat16
+            and self.head_dim == 128
+            and video_rope.widths == (32, 48, 48)
+            and q.size(2) + audio.size(1) <= 65535
+        ):
+            out = self._attend_avatar_bsnd(q, k, v, audio, video_rope, audio_rope)
+            x_out, a_out = out.split((sum(video_counts), audio.size(1)))
+            a_local = gather_heads(a_out, self.cp_group).permute(2, 0, 1, 3).flatten(2)
+            return self.project_output(x_out, self.x_proj, video_counts), self.a_proj(a_local)
+
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
         q = apply_rotary(
             q,
@@ -580,25 +697,26 @@ class RefinerBlock(nn.Module):
         self.x_adamod = self.a_adamod = None
 
     def forward(self, video, audio, selector: Tensor | int, video_rope, audio_rope):
+        fused_scale = self.self_attention.ascend_avatar_attention
         xs, xg, xms, xmg = self.x_modulation.unbind(1)
         if isinstance(selector, int):
             xs, xg, xms, xmg = xs[selector], xg[selector], xms[selector], xmg[selector]
             selector = None
-        video_input = refiner_affine(video, xs, selector=selector)
+        video_input = refiner_affine(video, xs, selector=selector, fused_scale=fused_scale)
         audio_input = None
         if audio is not None:
             audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
-            audio_input = refiner_affine(audio, audio_attn_scale)
+            audio_input = refiner_affine(audio, audio_attn_scale, fused_scale=fused_scale)
         vx, ax = self.self_attention(video_input, audio_input, video_rope, audio_rope)
-        video = refiner_affine(vx, xg, video, selector=selector)
-        video_input = refiner_affine(video, xms, selector=selector)
+        video = refiner_affine(vx, xg, video, selector=selector, fused_scale=fused_scale)
+        video_input = refiner_affine(video, xms, selector=selector, fused_scale=fused_scale)
         video_update = self.x_mlp(video_input)
-        video = refiner_affine(video_update, xmg, video, selector=selector)
+        video = refiner_affine(video_update, xmg, video, selector=selector, fused_scale=fused_scale)
         if audio is not None:
-            audio = refiner_affine(ax, ag, audio)
-            audio_input = refiner_affine(audio, ams)
+            audio = refiner_affine(ax, ag, audio, fused_scale=fused_scale)
+            audio_input = refiner_affine(audio, ams, fused_scale=fused_scale)
             audio_update = self.a_mlp(audio_input)
-            audio = refiner_affine(audio_update, amg, audio)
+            audio = refiner_affine(audio_update, amg, audio, fused_scale=fused_scale)
         return video, audio
 
 
@@ -646,6 +764,15 @@ class SpatialUpsampler(nn.Module):
 
 
 class LatentUpscaler(nn.Module):
+    @classmethod
+    def from_checkpoint(cls, path: Path, device: torch.device) -> LatentUpscaler:
+        """Load the Refiner's FP32 upscaler on the Backbone leader."""
+        config, weights_path = resolve_checkpoint(path)
+        with torch.device("meta"):
+            model = cls(config["video_channels"], config["upscaler_channels"], config["upscaler_blocks"]).float()
+        load_weights(model, weights_path, checkpoint_prefix="upscaler.")
+        return model.to(device).eval().requires_grad_(False)
+
     def __init__(self, in_channels: int, channels: int, blocks: int):
         super().__init__()
         self.initial_conv = nn.Conv3d(in_channels, channels, 3, padding=1)

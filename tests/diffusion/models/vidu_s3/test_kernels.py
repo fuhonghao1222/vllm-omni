@@ -57,6 +57,39 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))], indirect=True
+)
+@pytest.mark.parametrize(("in_features", "out_features", "group_size"), [(256, 128, 64), (256, 128, 128)])
+def test_vidu_transposed_refiner_int8_matches_native_layout(device, in_features, out_features, group_size):
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+    from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration
+    from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_stage_parallel
+
+    if not supports_avatar_stage_parallel(device):
+        pytest.skip("Requires Ascend 910B2C or 910B4")
+    generator = torch.Generator().manual_seed(11)
+    params = {
+        "weight": torch.randint(-127, 128, (out_features, in_features), generator=generator, dtype=torch.int8),
+        "weight_scale": torch.rand(out_features, in_features // group_size, generator=generator) * 0.01,
+    }
+    native = Int8Linear(in_features, out_features, group_size=group_size)
+    transposed = Int8Linear(in_features, out_features, group_size=group_size)
+    for module in (native, transposed):
+        module.load_state_dict(params)
+        module.to(device)
+    transposed.use_transposed_ascend_int8 = True
+    x = torch.randn((2, 17, in_features), generator=generator, dtype=torch.bfloat16).to(device)
+    torch.testing.assert_close(transposed(x), native(x), rtol=0, atol=0)
+    assert transposed._native_weight_scale is None
+    with ascend_avatar_acceleration():
+        expected = native(x)
+        actual = transposed(x)
+    assert transposed._native_weight_scale is not None
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+    assert transposed.weight.is_contiguous()
+
+
 @pytest.mark.cpu
 @pytest.mark.parametrize(("rows", "columns"), [(0, 128), (3, 0)])
 def test_vidu_a5_groupwise_int8_empty_output(rows: int, columns: int) -> None:
