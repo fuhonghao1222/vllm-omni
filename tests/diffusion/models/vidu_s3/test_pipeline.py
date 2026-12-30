@@ -1886,6 +1886,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.fp8_linear = "off"
     pipe.sm90_int8_kernel = False
     pipe.avatar_cuda_graph = False
+    pipe.avatar_rolling_kv = False
     pipe.refiner_cuda_graph = False
     pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)
 
@@ -2098,6 +2099,93 @@ def test_avatar_attention_replicated_audio_and_static_kv_match_dynamic(tmp_path,
     assert short_cond.audio.key.shape == (2, 1, 16)
 
 
+def test_avatar_rolling_kv_refreshes_only_time(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone as dense
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+    from vllm_omni.diffusion.models.vidu_s3.kv_history import HEAD_AUDIO, ViduS3PagedHistory
+    from vllm_omni.platforms.npu.models.vidu_s3 import apply_grouped_rotary
+
+    gen = torch.Generator().manual_seed(74)
+
+    def sample(n):
+        return torch.randn(n, 3, 128, generator=gen, dtype=torch.bfloat16)
+
+    bias = sample(1)[0, 0]
+    attn = SimpleNamespace(r_embed=SimpleNamespace(weight=bias[None]))
+    angles = torch.randn(7, 64, generator=gen)
+    old = RotaryPhases(angles.cos(), angles.sin(), (32, 48, 48))
+    angles[:, :16] += 1.5
+    shifted = RotaryPhases(angles.cos(), angles.sin(), old.widths)
+    calls = []
+
+    def rotate(x, phases, *, add_bias, out=None):
+        calls.append(x.shape[-1])
+        result = apply_grouped_rotary(x, *phases, fused=False, low_precision=False, dtype=x.dtype) + add_bias
+        return result if out is None else out.copy_(result)
+
+    monkeypatch.setattr(dense, "apply_rotary", rotate)
+    raw, value = sample(7), sample(7)
+    scratch = dense.PreparedAvatarKV(sample(10), sample(10), 2, 7)
+    scratch.key[2:9].copy_(rotate(raw, old, add_bias=bias))
+    block = Mock(return_value=(raw, dense.KV(raw.clone(), value)))
+    model = SimpleNamespace(
+        vidu_blocks=[block],
+        patch_embed=torch.nn.Identity(),
+        final_layer=lambda video, step: video,
+        avatar_rolling_kv=True,
+    )
+    _, saved = dense.ViduS3DenseBackbone._avatar_step(model, raw, 1, [scratch], old, write=True)
+    scratch.key.zero_()
+    assert torch.equal(saved[0].key[..., :32], raw[..., :32])
+    cond = dense.Conditions(
+        dense.KV(sample(2), sample(2)), dense.KV(sample(3), sample(3)), dense.KV(sample(1), sample(1))
+    )
+
+    def pack(history, rolling):
+        buffers = (sample(18), sample(18))
+        return dense.DenseAttention.prepare_static_kv_from_raw(
+            attn, cond, history, shifted, 5, buffers=buffers, rolling=rolling
+        )
+
+    full = pack([dense.KV(raw, value)], False)
+    pages = Mock(handles=[])
+    pages.retained_layer_views.return_value = []
+    writer = ViduS3PagedHistory(pages, 7, HEAD_AUDIO)
+    pages.begin_commit.return_value = [Mock()]
+    writer.append([(*saved[0], sample(HEAD_AUDIO), sample(HEAD_AUDIO))], sink_chunks=1, window_chunks=2)
+    pages.handles = [SimpleNamespace(num_tokens=7 + HEAD_AUDIO)]
+    pages.retained_layer_views.return_value = [pages.assemble.call_args.args[-2:]]
+    reader = ViduS3PagedHistory(pages, 5, HEAD_AUDIO)
+    paged = [dense.KV(k, v) for k, v, _, _ in reader.layers[0]]
+    for history in (saved, paged):
+        packed = pack(history, True)
+        assert packed.current_start == full.current_start == 9
+        for region in (slice(0, 9), slice(14, None)):
+            assert torch.equal(packed.key[region], full.key[region])
+            assert torch.equal(packed.value[region], full.value[region])
+    assert calls == [128, 128, 32, 32]
+    dense.ViduS3DenseBackbone.reset(model)
+    assert model.cache == () and model._avatar_static_kv_bufs is None
+
+
+@pytest.mark.parametrize("option", ["true", True])
+def test_avatar_rolling_kv_rejects_invalid_config(tmp_path, monkeypatch, option):
+    root = _make_model_index(tmp_path, variants=("avatar-mini",))
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    with pytest.raises(ValueError, match="avatar_rolling_kv"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(root),
+                model_class_name="ViduS3Pipeline",
+                task_type="avatar",
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+                model_config={"model_variant": "avatar-mini", "avatar_rolling_kv": option},
+            )
+        )
+
+
 def test_avatar_cuda_graph_pipeline_flags(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -2228,6 +2316,13 @@ def test_avatar_cuda_graph_pipeline_flags(tmp_path, monkeypatch):
         )
     )
     spec_off = pipe_off.ar_diffusion_kv_cache_spec()
+    assert not pipe_off.avatar_rolling_kv
+    pipe_off.avatar_rolling_kv = True
+    rolling = pipe_off.ar_diffusion_kv_cache_spec()
+    pipe_off.avatar_rolling_kv = False
+    tokens = (19 + 3) * pipe_off.ar_grid_tokens + 25 + pipeline_vidu_s3.MAX_TEXT_TOKENS
+    extra = rolling.model_owned_state_bytes_per_session - spec_off.model_owned_state_bytes_per_session
+    assert extra == 4 * 30 * 3072 * tokens
     spec_on = pipe.ar_diffusion_kv_cache_spec()
     assert spec_on.model_owned_state_bytes_per_session > spec_off.model_owned_state_bytes_per_session
     delta = spec_on.model_owned_state_bytes_per_session - spec_off.model_owned_state_bytes_per_session

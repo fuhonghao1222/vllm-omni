@@ -321,6 +321,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
             (default: False).
+        avatar_rolling_kv (bool):
+            Reuse spatial RoPE across Avatar Mini chunks on one Ascend 910B.
+            Defaults to False. Reserves a per-layer packed KV workspace.
         enable_vae_fast_path (bool):
             Apply vLLM-Omni's ``vae_fast_path`` and ``vae_encode_fast_path``
             hooks when loading the video VAE codec. Defaults to True for
@@ -448,6 +451,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise ValueError("model_config.avatar_cuda_graph must be a boolean")
         if self.avatar_cuda_graph and (self.variant != "mini" or self.task != "avatar"):
             raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
+        self.avatar_rolling_kv = cfg.get("avatar_rolling_kv", False)
+        if type(self.avatar_rolling_kv) is not bool:
+            raise ValueError("model_config.avatar_rolling_kv must be a boolean")
+        if self.avatar_rolling_kv:
+            if self.variant != "mini" or self.task != "avatar" or self.avatar_cuda_graph:
+                raise ValueError("avatar_rolling_kv requires avatar-mini without avatar_cuda_graph")
+            if self.device.type != "npu":
+                raise ValueError("avatar_rolling_kv requires Ascend 910B")
+            from vllm_omni.platforms.npu.models.vidu_s3 import is_910b
+
+            if not is_910b(self.device) or od_config.parallel_config.world_size != 1:
+                raise ValueError("avatar_rolling_kv requires one Ascend 910B")
         self.expert_int8_weights = cfg.get("expert_int8_weights", True)
         if type(self.expert_int8_weights) is not bool:
             raise ValueError("model_config.expert_int8_weights must be a boolean")
@@ -759,6 +774,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             current_omni_platform.empty_cache()
         elif self.sm90_int8_kernel:
             enable_sm90_int8(backbone, self.device)
+        if self.avatar_rolling_kv:
+            backbone.avatar_rolling_kv = True
         if self.avatar_cuda_graph:
             backbone.enable_avatar_graph()
         return backbone
@@ -854,7 +871,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             graph_kv_bytes = (
                 4 * layers * heads * head_size * (static_kv_tokens + cond_kv_tokens) + AVATAR_GRAPH_POOL_BYTES
             )
-        elif avatar and self.variant == "mini" and self.device.type == "musa":
+        elif self.avatar_rolling_kv or (avatar and self.variant == "mini" and self.device.type == "musa"):
             static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
             graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
         refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0

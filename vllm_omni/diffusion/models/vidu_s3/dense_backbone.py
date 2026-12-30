@@ -53,6 +53,7 @@ class ViduS3DenseBackbone(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
+    avatar_rolling_kv: bool = False
     avatar_graph: GraphedForward | None = None
     avatar_cond_graph: GraphedForward | None = None
     _active_prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
@@ -357,7 +358,11 @@ class ViduS3DenseBackbone(nn.Module):
 
         prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
         kv_sig: tuple[int, int, int, int, int] | None = None
-        if self.avatar_graph is not None or (not prefill and self.device.type == "musa"):
+        if self.avatar_rolling_kv and (
+            self.avatar_graph is not None or self.cp_group is not None or video_rope.widths != (32, 48, 48)
+        ):
+            raise ValueError("Rolling KV requires eager single-device history with (32, 48, 48) RoPE")
+        if self.avatar_rolling_kv or self.avatar_graph is not None or (not prefill and self.device.type == "musa"):
             video_history = tuple([part.video[i] for part in cache] for i in range(len(self.vidu_blocks)))
             curr_tokens = frames * height * width
             max_hist_frames = 1 + (self.sink_chunks + self.window_chunks - 1) * BODY_FRAMES
@@ -674,6 +679,7 @@ class ViduS3DenseBackbone(nn.Module):
                 hist,
                 history_rope,
                 curr_tokens,
+                rolling=self.avatar_rolling_kv,
                 buffers=(buf[0].narrow(0, 0, total), buf[1].narrow(0, 0, total)),
             )
             for block, cond, hist, buf in zip(self.vidu_blocks, conditions, raw_histories, cached_bufs, strict=True)
@@ -716,6 +722,10 @@ class ViduS3DenseBackbone(nn.Module):
                 write=write,
             )
             if write:
+                if self.avatar_rolling_kv:
+                    rotated = static_kv.key.narrow(0, static_kv.current_start, static_kv.current_len)
+                    time_dim = video_rope.widths[0]
+                    kv.key[..., time_dim:].copy_(rotated[..., time_dim:])
                 saved.append(kv)
         return self.final_layer(video, step), saved
 
@@ -798,6 +808,8 @@ class ViduS3DenseBackbone(nn.Module):
         return video, current
 
     def reset(self) -> None:
+        if self.avatar_rolling_kv:
+            self._avatar_static_kv_bufs = None
         self.cache: tuple[ChunkKV, ...] = ()
         self.editing_cache: tuple[list[KV], ...] = ()
         self.static_conditions: tuple[EditingConditions, ...] = ()
@@ -1040,8 +1052,13 @@ class DenseAttention(nn.Module):
         current_len: int,
         *,
         buffers: tuple[Tensor, Tensor],
+        rolling: bool = False,
     ) -> PreparedAvatarKV:
-        """Assemble static KV into pre-allocated buffers with in-place history RoPE and bias."""
+        """Pack history and conditions, leaving the current chunk writable.
+
+        Rolling history retains spatial RoPE and bias on the fixed request grid.
+        Only the raw temporal band needs rotation after a window shift.
+        """
         key_buf, val_buf = buffers
         pos = 0
         if conditions.reference is not None:
@@ -1059,7 +1076,17 @@ class DenseAttention(nn.Module):
         if hist_len:
             hist_k = key_buf.narrow(0, hist_start, hist_len)
             bias = None if self.r_embed is None else self.r_embed.weight[0]
-            apply_rotary(hist_k, history_rope, out=hist_k, add_bias=bias)
+            if rolling:
+                time_dim = history_rope.widths[0]
+                history_rope = RotaryPhases(
+                    history_rope.cos[:, : time_dim // 2], history_rope.sin[:, : time_dim // 2], (time_dim,)
+                )
+                hist_k = hist_k[..., :time_dim]
+                if bias is not None:
+                    bias = bias[:time_dim]
+                hist_k.copy_(apply_rotary(hist_k, history_rope, add_bias=bias))
+            else:
+                apply_rotary(hist_k, history_rope, out=hist_k, add_bias=bias)
         prefix_len = pos
         pos += current_len
         for sk, sv in (

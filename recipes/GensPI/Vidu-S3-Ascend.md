@@ -12,6 +12,16 @@ with 32 GiB each and run one offline request at a time through `Omni`.
 | `avatar-mini`, `editing-mini` | Dense INT8 | `ulysses_degree=4` | CPU |
 | `avatar-pro`, `editing-pro` | MoE W4A8 | `tensor_parallel_size=4` | Sharded across the four TP ranks |
 
+## Experimental single-device Avatar Mini history
+
+For offline or realtime `avatar-mini` on one Ascend 910B, set
+`model_config.avatar_rolling_kv` to `true` to pack the attention inputs once
+per chunk and reuse spatial key rotations across windows. The default is
+`false`. Leave it disabled for the four-device examples below and when using
+Avatar CUDA graphs. The option keeps a separate per-layer KV workspace
+until the backbone resets. Check peak memory on the target resolution before
+enabling it for long requests.
+
 ## Environment
 
 Follow the [NPU installation guide](../../docs/getting_started/installation/npu.md)

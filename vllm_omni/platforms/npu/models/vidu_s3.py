@@ -33,7 +33,7 @@ def supports_avatar_acceleration(device: torch.device) -> bool:
     return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
 
 
-def _is_910b(device: torch.device) -> bool:
+def is_910b(device: torch.device) -> bool:
     if device.type != "npu":
         return False
     import torch_npu
@@ -426,7 +426,7 @@ def shuffle_weighted_sum(
 
 def prepare_native_int8_weights(model: nn.Module, device: torch.device) -> None:
     """Pretranspose eligible groupwise INT8 layers for 910B weight-quantized matmul."""
-    if not _is_910b(device):
+    if not is_910b(device):
         return
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
 
@@ -460,7 +460,7 @@ def load_native_w4_cache(
     model: nn.Module, checkpoint: Path, *, tp_rank: int, tp_size: int, device: torch.device
 ) -> None:
     """Use the checkpoint's optional Ascend G16 cache when present on 910B."""
-    if not _is_910b(device):
+    if not is_910b(device):
         return
     root = checkpoint.parent / "ascend_g16"
     manifest_path = root / "manifest.json"
