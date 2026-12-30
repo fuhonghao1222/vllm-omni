@@ -663,6 +663,9 @@ class ViduS3DenseBackbone(nn.Module):
         if cached_bufs is None or cached_cap < cap_needed or cached_shape != head_shape:
             if self.avatar_graph is not None and cached_bufs is not None:
                 self.avatar_graph.clear()
+            if self.avatar_rolling_kv:
+                self._avatar_static_kv_bufs = None
+                cached_bufs = None
             cached_bufs = tuple(
                 (
                     ref_t.new_empty((cap_needed, ref_t.shape[1], ref_t.shape[2])),

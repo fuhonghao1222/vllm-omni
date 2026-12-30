@@ -2168,6 +2168,39 @@ def test_avatar_rolling_kv_refreshes_only_time(monkeypatch):
     assert model.cache == () and model._avatar_static_kv_bufs is None
 
 
+def test_avatar_rolling_kv_releases_workspace_before_caption_growth(monkeypatch):
+    import weakref
+
+    from vllm_omni.diffusion.models.vidu_s3 import dense_backbone as dense
+
+    def kv(n):
+        return dense.KV(torch.zeros(n, 2, 128), torch.zeros(n, 2, 128))
+
+    attn = SimpleNamespace()
+    attn.prepare_static_kv_from_raw = dense.DenseAttention.prepare_static_kv_from_raw.__get__(attn)
+    model = SimpleNamespace(
+        avatar_graph=None, avatar_rolling_kv=True, vidu_blocks=[SimpleNamespace(self_attention=attn)]
+    )
+
+    def prepare(length):
+        cond = dense.Conditions(None, kv(2), kv(length))
+        dense.ViduS3DenseBackbone._prepare_reusable_avatar_kv(model, [cond], [[]], None, 3, min_capacity=0)
+
+    prepare(4)
+    previous = [weakref.ref(t) for t in model._avatar_static_kv_bufs[0]]
+    prepare(3)
+    assert all(ref() is not None for ref in previous)
+    allocate = torch.Tensor.new_empty
+
+    def checked_allocate(tensor, shape):
+        assert all(ref() is None for ref in previous)
+        return allocate(tensor, shape)
+
+    monkeypatch.setattr(torch.Tensor, "new_empty", checked_allocate)
+    prepare(12)
+    assert model._avatar_static_kv_cap == 17
+
+
 @pytest.mark.parametrize("option", ["true", True])
 def test_avatar_rolling_kv_rejects_invalid_config(tmp_path, monkeypatch, option):
     root = _make_model_index(tmp_path, variants=("avatar-mini",))
