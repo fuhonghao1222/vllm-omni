@@ -1,0 +1,89 @@
+{
+  "runs": {
+    "A0": {
+      "warmup": 341.8681002734229,
+      "seconds": 255.20716408453882,
+      "peak_mib": 58009,
+      "process_peak_mib": 58009,
+      "sha256": "88256e9bc3d34452a2b5f773a18b172306f0ec27a225b3bc7aba44a546f2b4fa",
+      "warmup_equal": true,
+      "video_seconds": 30.041667,
+      "audio_seconds": 30.041667
+    },
+    "A1": {
+      "warmup": 341.86916057858616,
+      "seconds": 255.87071381229907,
+      "peak_mib": 58007,
+      "process_peak_mib": 58007,
+      "sha256": "88256e9bc3d34452a2b5f773a18b172306f0ec27a225b3bc7aba44a546f2b4fa",
+      "warmup_equal": true,
+      "video_seconds": 30.041667,
+      "audio_seconds": 30.041667
+    },
+    "A2": {
+      "warmup": 343.472289388068,
+      "seconds": 255.7088722139597,
+      "peak_mib": 58006,
+      "process_peak_mib": 58006,
+      "sha256": "88256e9bc3d34452a2b5f773a18b172306f0ec27a225b3bc7aba44a546f2b4fa",
+      "warmup_equal": true,
+      "video_seconds": 30.041667,
+      "audio_seconds": 30.041667
+    },
+    "F0": {
+      "warmup": 324.72830906976014,
+      "seconds": 235.89017050433904,
+      "peak_mib": 58010,
+      "process_peak_mib": 58010,
+      "sha256": "a3d7b66c0e87ad092d909f29056e595fafd82b90d77aff38415ed696efc7f607",
+      "warmup_equal": true,
+      "video_seconds": 30.041667,
+      "audio_seconds": 30.041667
+    },
+    "F1": {
+      "warmup": 318.5394469136372,
+      "seconds": 235.4731904817745,
+      "peak_mib": 58009,
+      "process_peak_mib": 58009,
+      "sha256": "a3d7b66c0e87ad092d909f29056e595fafd82b90d77aff38415ed696efc7f607",
+      "warmup_equal": true,
+      "video_seconds": 30.041667,
+      "audio_seconds": 30.041667
+    },
+    "F2": {
+      "warmup": 319.354142870754,
+      "seconds": 235.145304213278,
+      "peak_mib": 58008,
+      "process_peak_mib": 58008,
+      "sha256": "a3d7b66c0e87ad092d909f29056e595fafd82b90d77aff38415ed696efc7f607",
+      "warmup_equal": true,
+      "video_seconds": 30.041667,
+      "audio_seconds": 30.041667
+    }
+  },
+  "pairs": {
+    "AF0": {
+      "psnr": 43.96922,
+      "ssim": 0.98595,
+      "pcm_equal": true,
+      "changed": 721,
+      "first": 1
+    },
+    "AF1": {
+      "psnr": 43.96922,
+      "ssim": 0.98595,
+      "pcm_equal": true,
+      "changed": 721,
+      "first": 1
+    },
+    "AF2": {
+      "psnr": 43.96922,
+      "ssim": 0.98595,
+      "pcm_equal": true,
+      "changed": 721,
+      "first": 1
+    }
+  },
+  "default_sha256": "88256e9bc3d34452a2b5f773a18b172306f0ec27a225b3bc7aba44a546f2b4fa",
+  "laser_calls_in_separate_run": 1440
+}
